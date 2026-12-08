@@ -67,14 +67,15 @@ curl -i 'http://127.0.0.1:8080/health?token=wrong'
 
 ## Deploy with Docker Compose
 
-Copy `.env.example` to `.env`, edit the values, then run:
+Edit the comments-annotated values (`ports`, `PATHNAME`, `TOKEN`) in `compose.yaml`, then run:
 
 ```sh
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 docker compose logs
 ```
 
-Do not commit your real `.env` file. It is excluded by `.dockerignore`.
+The image is built by GitHub Actions (`.github/workflows/docker.yml`) and published to `ghcr.io/lqzhgood/in-lan` for `linux/amd64` and `linux/arm64`. Do not commit a real `TOKEN` to `compose.yaml`.
 
 ## NAS / private-network notes
 
