@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 .history
 .env
+
+# Certificates and keys mounted at /data
+data/

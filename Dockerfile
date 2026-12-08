@@ -5,22 +5,24 @@ WORKDIR /app
 COPY Cargo.lock Cargo.toml ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs \
     && cargo build --release --locked
-    
+
 COPY src ./src
 RUN touch src/main.rs && cargo build --release --locked
 
 # Runtime stage
 FROM debian:bookworm-slim AS runtime
-RUN groupadd --system --gid 10001 inlan \
-    && useradd --system --uid 10001 --gid inlan --no-create-home inlan
-    
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/in-lan /usr/local/bin/in-lan
 
-USER 10001:10001
+# Certificates live here: mount a host directory to keep or supply them.
+# Runs as root so a freshly created bind mount (owned by root) is writable
+# without a chown step on the NAS. No VOLUME: no anonymous volume when unmounted.
+RUN mkdir /data
+
 EXPOSE 8080
 ENV PORT=8080
 

@@ -6,16 +6,20 @@ services:
     ports:
       # "<host port on the NAS>:8080"; change only the left side.
       # The container always listens on 8080 (set by the image).
+      # This one port answers both http:// and https://.
       - "8080:8080"
     environment:
       # Empty means any path; example: /health
       PATHNAME: ""
       # Empty disables token authentication; set a long random value.
       TOKEN: ""
+    volumes:
+      # cert.pem + key.pem: put your own here, or a 10-year self-signed pair is
+      # created on first start and reused afterwards.
+      - ./data:/data
     mem_limit: 64m
     cpus: 0.5
     logging:
-      driver: json-file
-      options:
-        max-size: "1m"
-        max-file: "3"
+      # Discard all output so nothing is written to disk. `docker logs` is empty;
+      # comment out these two lines while troubleshooting a failed start.
+      driver: none
