@@ -1,16 +1,28 @@
 # in-lan
 
-A tiny HTTP reachability probe intended for deployment on a private LAN. Every authorized HTTP request, regardless of method or URL path (unless restricted), receives `200 OK` with the body `ok`.
+English | [简体中文](README.zh-CN.md)
 
-Unauthorized requests receive an empty `404 Not Found` response. The service does not return an error message or a server banner, and it intentionally does not log request URLs (which could contain the query token).
+A tiny HTTP/HTTPS reachability probe intended for deployment on a private LAN. Every authorized request, regardless of method or URL path (unless restricted), receives `200 OK` with the body `ok`.
+
+Unauthorized requests receive an empty `404 Not Found` response. The service does not return an error message or a server banner.
+
+## Features
+
+- **One port, two protocols.** The same port answers `http://` and `https://`. The server looks at the first byte of each connection: a TLS handshake goes to HTTPS, anything else to plain HTTP. Both return the same responses; HTTP is not redirected.
+- **Bring your own certificate, or get a self-signed one.** Without a certificate, a 10-year self-signed ECDSA P-256 certificate is created on first start and reused afterwards.
+- **No log files.** The access log goes to stdout only (method, path and status; never the query string, which may contain the token). The provided `compose.yaml` sets the Docker log driver to `none`, so nothing is written to disk.
 
 ## Configuration
 
 | Environment variable | Default | Description |
 | --- | --- | --- |
-| `PORT` | `8080` | HTTP listen port inside the container |
+| `PORT` | `8080` | Listen port for both HTTP and HTTPS |
 | `PATHNAME` | empty | Optional exact URL path restriction, for example `/health` |
 | `TOKEN` | empty | Optional token required in the `token` query parameter |
+| `TLS_CERT_FILE` | `/data/cert.pem` | PEM certificate (may include the full chain) |
+| `TLS_KEY_FILE` | `/data/key.pem` | PEM private key (PKCS#8, PKCS#1/RSA or SEC1/EC) |
+
+Path and token:
 
 - Empty `PATHNAME`: any request path is accepted.
 - Non-empty `PATHNAME`: the request path must match exactly.
@@ -18,6 +30,26 @@ Unauthorized requests receive an empty `404 Not Found` response. The service doe
 - Non-empty `TOKEN`: exactly one `token` query parameter must match.
 - If either configured check fails, the response is an empty `404`.
 - The token comparison uses a constant-time byte comparison.
+
+Connections that send nothing (or no complete request headers) within 10 seconds are closed.
+
+## HTTPS certificate
+
+The certificate is chosen at startup:
+
+| Situation | Result |
+| --- | --- |
+| `/data/cert.pem` and `/data/key.pem` both exist | They are used |
+| Neither exists | A self-signed pair is created there and reused on later starts |
+| Neither exists and `/data` is not writable | An in-memory self-signed certificate is used (it changes on every restart) and a warning is printed |
+| Only one of the two exists | Startup fails |
+| `TLS_CERT_FILE` and `TLS_KEY_FILE` both set | Those files are used; startup fails if they cannot be read |
+| Only one of the two variables set | Startup fails |
+
+- The self-signed certificate is valid for 10 years, with `CN=in-lan` and SANs `localhost`, `127.0.0.1` and `in-lan`. Clients must skip verification (`curl -k`) or trust that certificate explicitly.
+- Generated files are written with mode `0644` so they are easy to copy or replace on a NAS.
+- **Use your own certificate:** put it in the mounted directory as `cert.pem` and `key.pem` (or point the two variables at other files), then restart the container. Certificates are read only at startup.
+- **Renew the self-signed certificate:** delete both files and restart.
 
 ## Run locally
 
@@ -28,10 +60,11 @@ cargo test
 cargo run
 ```
 
-Try it:
+Locally the default `/data` usually does not exist, so an in-memory certificate is used. Try it:
 
 ```sh
-curl -i http://127.0.0.1:8080/anything
+curl -i  http://127.0.0.1:8080/anything
+curl -ik https://127.0.0.1:8080/anything
 ```
 
 ## Build and run with Docker
@@ -42,10 +75,13 @@ Build the image:
 docker build -t in-lan:local .
 ```
 
-Run with defaults:
+Run with defaults, keeping the certificate in `./data`:
 
 ```sh
-docker run -d --name in-lan --restart unless-stopped -p 8080:8080 in-lan:local
+docker run -d --name in-lan --restart unless-stopped \
+  -p 8080:8080 \
+  -v ./data:/data \
+  in-lan:local
 ```
 
 Run with a path and token:
@@ -53,6 +89,7 @@ Run with a path and token:
 ```sh
 docker run -d --name in-lan --restart unless-stopped \
   -p 8080:8080 \
+  -v ./data:/data \
   -e PATHNAME=/health \
   -e TOKEN='replace-with-a-long-random-value' \
   in-lan:local
@@ -61,33 +98,40 @@ docker run -d --name in-lan --restart unless-stopped \
 Verify:
 
 ```sh
-curl -i 'http://127.0.0.1:8080/health?token=replace-with-a-long-random-value'
-curl -i 'http://127.0.0.1:8080/health?token=wrong'
+curl -i  'http://127.0.0.1:8080/health?token=replace-with-a-long-random-value'
+curl -ik 'https://127.0.0.1:8080/health?token=replace-with-a-long-random-value'
+curl -i  'http://127.0.0.1:8080/health?token=wrong'
 ```
+
+`docker run` uses Docker's default `json-file` log driver, which stores the access log on the host. Add `--log-driver none` to avoid that.
 
 ## Deploy with Docker Compose
 
-Edit the comments-annotated values (`ports`, `PATHNAME`, `TOKEN`) in `compose.yaml`, then run:
+Edit the commented values (`ports`, `PATHNAME`, `TOKEN`) in `compose.yaml`, then run:
 
 ```sh
 docker compose pull
 docker compose up -d
-docker compose logs
+docker compose ps
 ```
 
-The image is built by GitHub Actions (`.github/workflows/docker.yml`) and published to `ghcr.io/lqzhgood/in-lan` for `linux/amd64` and `linux/arm64`. Do not commit a real `TOKEN` to `compose.yaml`.
+- `./data` next to `compose.yaml` holds the certificate. Docker creates it on first start if it is missing.
+- Logging is disabled (`driver: none`), so `docker logs` shows nothing. If the container does not start, comment out the `logging` block, run `docker compose up -d` again and check `docker compose logs`.
+
+The image is built by GitHub Actions (`.github/workflows/docker.yml`) and published to `ghcr.io/lqzhgood/in-lan` for `linux/amd64` and `linux/arm64`. Do not commit a real `TOKEN` to `compose.yaml`, or private keys from `data/`.
 
 ## NAS / private-network notes
 
 - Publish the port only on the NAS LAN. Do not configure router port forwarding or expose it through a public reverse proxy.
 - If the NAS firewall is enabled, allow the chosen TCP port only from the LAN/VLANs that need to perform the probe.
 - Docker port publishing can make a service reachable beyond the host itself; verify the NAS firewall and router rules rather than assuming that “running on a NAS” makes it private.
-- The query token is a shared secret, not encryption. Use it only over a trusted private network, or put the service behind HTTPS if traffic crosses an untrusted network. Query strings can be recorded by clients and intermediaries, so avoid placing the token in public URLs or logs.
+- The query token is a shared secret. Over plain HTTP it travels unencrypted; use `https://` if traffic crosses a network you do not trust. Query strings can be recorded by clients and intermediaries, so avoid placing the token in public URLs or logs.
 - An empty response does not make a listening TCP/HTTP service impossible to discover. It only avoids returning an informative body or disclosing which authorization check failed.
 
 ## Container details
 
 - Multi-stage build: the Rust toolchain stays in the builder image, not the runtime image.
-- Runs as an unprivileged user (UID/GID 10001).
+- TLS uses rustls with the *ring* crypto backend (TLS 1.2 and 1.3).
+- Runs as root so a freshly created `./data` bind mount is writable without a `chown` on the NAS. Files it creates in `./data` are owned by root.
 - Listens on `0.0.0.0` inside the container so Docker port publishing can reach it.
-- No persistent volume is required.
+- `/data` is the only path that is written to, and only when a self-signed certificate is created.
