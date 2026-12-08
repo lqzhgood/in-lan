@@ -1,4 +1,6 @@
-use std::{env, net::SocketAddr, sync::Arc};
+mod tls;
+
+use std::{env, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -7,9 +9,27 @@ use axum::{
     response::IntoResponse,
     Router,
 };
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use subtle::ConstantTimeEq;
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
 use url::form_urlencoded;
+
+/// First byte of every TLS connection (a handshake record). Plain HTTP starts
+/// with an ASCII method name, so the two never collide.
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+
+/// Idle connections that send nothing (or no complete headers) within this
+/// time are closed.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct Config {
@@ -23,7 +43,9 @@ impl Config {
         if !pathname.is_empty()
             && (!pathname.starts_with('/') || pathname.contains('?') || pathname.contains('#'))
         {
-            return Err("PATHNAME must be empty or an absolute URL path (for example /health)".into());
+            return Err(
+                "PATHNAME must be empty or an absolute URL path (for example /health)".into(),
+            );
         }
 
         let token = env::var("TOKEN").unwrap_or_default();
@@ -102,6 +124,56 @@ async fn probe(
     response
 }
 
+fn router(config: Config) -> Router {
+    Router::new().fallback(probe).with_state(Arc::new(config))
+}
+
+/// Accepts connections on one port and serves each as HTTPS or plain HTTP,
+/// depending on its first byte.
+async fn serve(listener: TcpListener, app: Router, acceptor: TlsAcceptor) {
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                // Usually a temporary limit such as "too many open files"; retry shortly.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        tokio::spawn(handle_connection(stream, app.clone(), acceptor.clone()));
+    }
+}
+
+async fn handle_connection(stream: TcpStream, app: Router, acceptor: TlsAcceptor) {
+    // Peek does not consume the byte, so the HTTP or TLS layer still sees it.
+    let mut first = [0u8; 1];
+    let is_tls = match timeout(FIRST_BYTE_TIMEOUT, stream.peek(&mut first)).await {
+        Ok(Ok(n)) if n > 0 => first[0] == TLS_HANDSHAKE_RECORD,
+        // Timed out, closed without sending anything, or a socket error.
+        _ => return,
+    };
+
+    if is_tls {
+        if let Ok(Ok(tls_stream)) = timeout(FIRST_BYTE_TIMEOUT, acceptor.accept(stream)).await {
+            serve_http(tls_stream, app).await;
+        }
+    } else {
+        serve_http(stream, app).await;
+    }
+}
+
+async fn serve_http<S>(io: S, app: Router)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // Errors here are client-side problems (bad request, reset); drop the connection quietly.
+    let _ = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(FIRST_BYTE_TIMEOUT)
+        .serve_connection(TokioIo::new(io), TowerToHyperService::new(app))
+        .await;
+}
+
 #[tokio::main]
 async fn main() {
     let (config, port) = Config::from_env().unwrap_or_else(|error| {
@@ -109,23 +181,26 @@ async fn main() {
         std::process::exit(1);
     });
 
+    let tls = tls::from_env().unwrap_or_else(|error| {
+        eprintln!("TLS configuration error: {error}");
+        std::process::exit(1);
+    });
+    match &tls.source {
+        tls::Source::Loaded(path) => println!("Using certificate {}", path.display()),
+        tls::Source::Generated(path) => {
+            println!("Created self-signed certificate {}", path.display())
+        }
+        tls::Source::InMemory => println!("Using an in-memory self-signed certificate"),
+    }
+
     let address = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = TcpListener::bind(address).await.unwrap_or_else(|error| {
         eprintln!("Could not bind to {address}: {error}");
         std::process::exit(1);
     });
 
-    // Log method, path and status only; never log the query string (it may contain the token).
-    let app = Router::new()
-        .fallback(probe)
-        .with_state(Arc::new(config));
-
-    println!("in-lan listening on 0.0.0.0:{port}");
-
-    axum::serve(listener, app).await.unwrap_or_else(|error| {
-        eprintln!("HTTP server error: {error}");
-        std::process::exit(1);
-    });
+    println!("in-lan listening on 0.0.0.0:{port} (HTTP and HTTPS)");
+    serve(listener, router(config), tls.acceptor).await;
 }
 
 #[cfg(test)]
@@ -179,5 +254,114 @@ mod tests {
         assert!(!token_matches(None, "secret"));
         assert!(!token_matches(Some("token=wrong"), "secret"));
         assert!(!token_matches(Some("token=secret&token=wrong"), "secret"));
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::{router, serve, tls, Config};
+    use std::sync::Arc;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    use tokio_rustls::{
+        rustls::{
+            client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+            pki_types::{CertificateDer, ServerName, UnixTime},
+            ClientConfig, DigitallySignedStruct, SignatureScheme,
+        },
+        TlsConnector,
+    };
+
+    /// Test-only verifier that accepts any certificate (like `curl -k`).
+    #[derive(Debug)]
+    struct AcceptAny;
+
+    impl ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            tls::provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    async fn start() -> u16 {
+        let (cert, key) = tls::self_signed().unwrap();
+        let acceptor = tls::acceptor_from_pem(cert.as_bytes(), key.as_bytes()).unwrap();
+        let config = Config {
+            pathname: "/health".into(),
+            token: "secret".into(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve(listener, router(config), acceptor));
+        port
+    }
+
+    async fn request<S>(mut stream: S, target: &str) -> String
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let req = format!("GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn same_port_serves_http_and_https() {
+        let port = start().await;
+
+        let http = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let response = request(http, "/health?token=secret").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("ok"), "{response}");
+
+        let http = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let response = request(http, "/health?token=wrong").await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+
+        let client = ClientConfig::builder_with_provider(tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny))
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let https = TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let response = request(https, "/health?token=secret").await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("ok"), "{response}");
     }
 }

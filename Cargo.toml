@@ -1,11 +1,20 @@
 [package]
 name = "in-lan"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "A tiny private-network HTTP reachability probe"
+description = "A tiny private-network HTTP/HTTPS reachability probe"
 
 [dependencies]
 axum = "0.8"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "service", "server", "http1"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem", "crypto"] }
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
 subtle = "2.6"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+time = "0.3.55"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
 url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "time"] }
