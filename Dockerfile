@@ -2,9 +2,12 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /app
 
-COPY Cargo.toml ./
+COPY Cargo.lock Cargo.toml ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked
+    
 COPY src ./src
-RUN cargo build --release
+RUN touch src/main.rs && cargo build --release --locked
 
 # Runtime stage
 FROM debian:bookworm-slim AS runtime
