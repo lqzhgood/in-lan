@@ -17,9 +17,9 @@ services:
       # cert.pem + key.pem: put your own here, or a 10-year self-signed pair is
       # created on first start and reused afterwards.
       - ./data:/data
-    mem_limit: 64m
-    cpus: 0.5
-    logging:
-      # Discard all output so nothing is written to disk. `docker logs` is empty;
-      # comment out these two lines while troubleshooting a failed start.
-      driver: none
+    # mem_limit: 64m
+    # cpus: 0.5
+    # logging:
+    #   # Discard all output so nothing is written to disk. `docker logs` is empty;
+    #   # comment out these two lines while troubleshooting a failed start.
+    #   driver: none
