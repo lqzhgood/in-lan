@@ -3,7 +3,7 @@ use std::{env, net::SocketAddr, sync::Arc};
 use axum::{
     body::Body,
     extract::{OriginalUri, State},
-    http::{Response, StatusCode},
+    http::{Method, Response, StatusCode},
     response::IntoResponse,
     Router,
 };
@@ -71,20 +71,35 @@ fn token_matches(query: Option<&str>, expected: &str) -> bool {
     bool::from(supplied_token.as_bytes().ct_eq(expected.as_bytes()))
 }
 
-async fn probe(State(config): State<Arc<Config>>, OriginalUri(uri): OriginalUri) -> Response<Body> {
+/// Builds one log line: method, path and status. The query string is never
+/// included because it may contain the token. The path is capped so that a
+/// flood of long URLs cannot inflate the log.
+fn log_line(method: &Method, path: &str, status: StatusCode) -> String {
+    let path: String = path.chars().take(200).collect();
+    format!("{method} {path} {}", status.as_u16())
+}
+
+async fn probe(
+    State(config): State<Arc<Config>>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+) -> Response<Body> {
     let authorized_path = path_matches(&config.pathname, uri.path());
     let authorized_token = token_matches(uri.query(), &config.token);
 
-    if !authorized_path || !authorized_token {
+    let response = if !authorized_path || !authorized_token {
         // Empty 404: do not reveal which check failed or return a service banner.
-        return StatusCode::NOT_FOUND.into_response();
-    }
+        StatusCode::NOT_FOUND.into_response()
+    } else {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(Body::from("ok"))
+            .expect("building a static HTTP response cannot fail")
+    };
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/plain; charset=utf-8")
-        .body(Body::from("ok"))
-        .expect("building a static HTTP response cannot fail")
+    println!("{}", log_line(&method, uri.path(), response.status()));
+    response
 }
 
 #[tokio::main]
@@ -100,7 +115,7 @@ async fn main() {
         std::process::exit(1);
     });
 
-    // Intentionally do not install request/access logging: query tokens must not be logged.
+    // Log method, path and status only; never log the query string (it may contain the token).
     let app = Router::new()
         .fallback(probe)
         .with_state(Arc::new(config));
@@ -115,7 +130,28 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{path_matches, token_matches};
+    use super::{log_line, path_matches, token_matches};
+    use axum::http::{Method, StatusCode};
+
+    #[test]
+    fn log_line_has_method_path_and_status() {
+        assert_eq!(
+            log_line(&Method::GET, "/health", StatusCode::OK),
+            "GET /health 200"
+        );
+        assert_eq!(
+            log_line(&Method::POST, "/x", StatusCode::NOT_FOUND),
+            "POST /x 404"
+        );
+    }
+
+    #[test]
+    fn log_line_truncates_long_paths() {
+        let long_path = format!("/{}", "a".repeat(500));
+        let line = log_line(&Method::GET, &long_path, StatusCode::OK);
+        // "GET " + 200 path chars + " 200"
+        assert_eq!(line.len(), 4 + 200 + 4);
+    }
 
     #[test]
     fn empty_path_allows_every_path() {
