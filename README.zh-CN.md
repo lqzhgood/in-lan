@@ -21,6 +21,7 @@
 | `TOKEN` | 空 | 可选，要求查询参数 `token` 等于该值 |
 | `TLS_CERT_FILE` | `/data/cert.pem` | PEM 格式证书（可包含完整证书链） |
 | `TLS_KEY_FILE` | `/data/key.pem` | PEM 格式私钥（PKCS#8、PKCS#1/RSA 或 SEC1/EC） |
+| `CORS_ORIGIN` | `*` | 允许在浏览器中读取响应的来源，见 [CORS](#cors浏览器跨域访问) |
 
 路径与 token：
 
@@ -50,6 +51,36 @@
 - 生成的文件权限为 `0644`，方便在 NAS 上复制或替换。
 - **使用自己的证书：** 把证书以 `cert.pem` 和 `key.pem` 放进挂载目录（或用两个环境变量指向其他文件），然后重启容器。证书只在启动时读取。
 - **重新生成自签证书：** 删除这两个文件后重启。
+
+## CORS（浏览器跨域访问）
+
+其他来源的网页可以用 `fetch` 调用探针并读取结果。允许哪些来源由 `CORS_ORIGIN` 控制：
+
+| `CORS_ORIGIN` | 结果 |
+| --- | --- |
+| 未设置（默认）或 `*` | 允许所有来源：`Access-Control-Allow-Origin: *` |
+| `https://a.example,http://192.168.1.10:3000` | 只允许列出的来源；原样回写请求的 `Origin`，并加 `Vary: Origin` |
+| 空（`CORS_ORIGIN=`） | 关闭 CORS，不发送任何 CORS 头 |
+
+- 空值表示关闭 CORS，这和 `PATHNAME`、`TOKEN` 相反（它们为空表示不限制）。
+- 每一项必须是 `http` 或 `https` 的 origin（`scheme://host[:port]`），不能带路径、查询参数或用户信息，末尾允许一个 `/`。每一项会先规范化（转小写、去掉默认端口），再做精确匹配。不支持通配子域和 `null`，`*` 不能和其他项混用。配置不合法时启动失败。
+- 只有请求带 `Origin` 头时才添加 CORS 头，所以 `curl` 等非浏览器客户端看到的响应和以前完全一样。
+- 路径或 token 校验失败返回的 `404` 也带 CORS 头，调用方页面可以据此区分 token 错误和服务不可达。响应体仍然为空。
+- 不支持凭据（cookie、HTTP 认证），从不发送 `Access-Control-Allow-Credentials`。token 照常放在 URL 里。
+- 预检请求（带 `Origin` 和 `Access-Control-Request-Method` 的 `OPTIONS`）：先校验路径和 token，失败返回空的 `404`。成功返回 `204`，响应体为空：请求的方法和请求头原样写入 `Access-Control-Allow-Methods` 和 `Access-Control-Allow-Headers`，`Access-Control-Max-Age` 为 `7200`；浏览器请求时还会返回 `Access-Control-Allow-Private-Network: true`。
+
+在其他来源的页面中调用：
+
+```js
+const res = await fetch("https://192.168.1.20:8080/health?token=...");
+console.log(res.status, await res.text()); // 200 "ok"
+```
+
+浏览器访问局域网地址的注意事项：
+
+- **混合内容。** `https://` 页面不能请求 `http://` 地址，探针也要用 `https://` 访问。
+- **自签证书。** 浏览器里的 `fetch` 无法跳过证书校验。要么换成受信任的证书，要么先在同一个浏览器里直接打开一次探针地址并接受警告（每个浏览器、每个用户配置文件都要做一次）。
+- **本地网络权限。** 新版 Chrome 在公网网站访问私有网络地址前会询问用户，需要用户为调用方网站允许一次。
 
 ## 本地运行
 
@@ -107,7 +138,7 @@ curl -i  'http://127.0.0.1:8080/health?token=wrong'
 
 ## 使用 Docker Compose 部署
 
-修改 `compose.yaml` 中带注释的值（`ports`、`PATHNAME`、`TOKEN`），然后执行：
+修改 `compose.yaml` 中带注释的值（`ports`、`PATHNAME`、`TOKEN`、`CORS_ORIGIN`），然后执行：
 
 ```sh
 docker compose pull

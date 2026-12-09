@@ -5,7 +5,14 @@ use std::{env, net::SocketAddr, sync::Arc, time::Duration};
 use axum::{
     body::Body,
     extract::{OriginalUri, State},
-    http::{Method, Response, StatusCode},
+    http::{
+        header::{
+            ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+            ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS,
+            ACCESS_CONTROL_REQUEST_METHOD, ORIGIN, VARY,
+        },
+        HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode,
+    },
     response::IntoResponse,
     Router,
 };
@@ -21,7 +28,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
-use url::form_urlencoded;
+use url::{form_urlencoded, Url};
 
 /// First byte of every TLS connection (a handshake record). Plain HTTP starts
 /// with an ASCII method name, so the two never collide.
@@ -31,10 +38,90 @@ const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 /// time are closed.
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long browsers may cache a preflight result. Chrome caps this at 7200.
+const PREFLIGHT_MAX_AGE: &str = "7200";
+
+/// Private Network Access headers (not defined by the `http` crate).
+const REQUEST_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-request-private-network");
+const ALLOW_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-allow-private-network");
+
 #[derive(Clone)]
 struct Config {
     pathname: String,
     token: String,
+    cors: Cors,
+}
+
+/// Which browser origins may read responses (`CORS_ORIGIN`).
+#[derive(Clone, Debug, PartialEq)]
+enum Cors {
+    /// Never send CORS headers.
+    Disabled,
+    /// `Access-Control-Allow-Origin: *`.
+    Any,
+    /// Serialized origins such as `https://app.example.com:8443`.
+    List(Vec<String>),
+}
+
+/// Parses `CORS_ORIGIN`. Unset means `*`; an empty value disables CORS;
+/// otherwise a comma-separated list of origins.
+fn parse_cors(value: Option<&str>) -> Result<Cors, String> {
+    let Some(value) = value else {
+        return Ok(Cors::Any);
+    };
+
+    let items: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+
+    if items.is_empty() {
+        return Ok(Cors::Disabled);
+    }
+    if items.contains(&"*") {
+        return if items.len() == 1 {
+            Ok(Cors::Any)
+        } else {
+            Err("CORS_ORIGIN cannot combine * with specific origins".into())
+        };
+    }
+
+    items
+        .into_iter()
+        .map(parse_origin)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Cors::List)
+}
+
+/// Validates one origin and returns it in the form browsers send in the
+/// `Origin` header (lowercase, default port removed).
+fn parse_origin(item: &str) -> Result<String, String> {
+    let invalid = || {
+        format!(
+            "CORS_ORIGIN entry {item:?} must be * or an origin such as https://app.example.com:8443"
+        )
+    };
+
+    // Wildcard subdomains are not supported; `url` would accept `*` as a host.
+    if item.contains('*') {
+        return Err(invalid());
+    }
+
+    let url = Url::parse(item).map_err(|_| invalid())?;
+    let is_origin_only = matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none();
+
+    if !is_origin_only {
+        return Err(invalid());
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 impl Config {
@@ -58,7 +145,22 @@ impl Config {
             return Err("PORT must be between 1 and 65535".into());
         }
 
-        Ok((Self { pathname, token }, port))
+        let cors = match env::var("CORS_ORIGIN") {
+            Ok(value) => parse_cors(Some(&value))?,
+            Err(env::VarError::NotPresent) => parse_cors(None)?,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err("CORS_ORIGIN must be valid UTF-8".into())
+            }
+        };
+
+        Ok((
+            Self {
+                pathname,
+                token,
+                cors,
+            },
+            port,
+        ))
     }
 }
 
@@ -101,17 +203,73 @@ fn log_line(method: &Method, path: &str, status: StatusCode) -> String {
     format!("{method} {path} {}", status.as_u16())
 }
 
+/// Returns the `Access-Control-Allow-Origin` value for this request, or
+/// `None` when the request has no `Origin` or the origin is not allowed.
+fn allowed_origin(cors: &Cors, origin: Option<&HeaderValue>) -> Option<HeaderValue> {
+    let origin = origin?;
+    match cors {
+        Cors::Disabled => None,
+        Cors::Any => Some(HeaderValue::from_static("*")),
+        Cors::List(origins) => origins
+            .iter()
+            .any(|allowed| allowed.as_bytes() == origin.as_bytes())
+            .then(|| origin.clone()),
+    }
+}
+
+/// A CORS preflight is an OPTIONS request carrying both `Origin` and
+/// `Access-Control-Request-Method`. Any other OPTIONS is a normal request.
+fn is_preflight(method: &Method, headers: &HeaderMap) -> bool {
+    method == Method::OPTIONS
+        && headers.contains_key(ORIGIN)
+        && headers.contains_key(ACCESS_CONTROL_REQUEST_METHOD)
+}
+
+/// Adds the preflight answer: every requested method and header is allowed,
+/// because the probe answers all of them the same way.
+fn add_preflight_headers(request: &HeaderMap, response: &mut HeaderMap) {
+    if let Some(method) = request.get(ACCESS_CONTROL_REQUEST_METHOD) {
+        response.insert(ACCESS_CONTROL_ALLOW_METHODS, method.clone());
+    }
+    if let Some(headers) = request.get(ACCESS_CONTROL_REQUEST_HEADERS) {
+        response.insert(ACCESS_CONTROL_ALLOW_HEADERS, headers.clone());
+    }
+    if request
+        .get(REQUEST_PRIVATE_NETWORK)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"))
+    {
+        response.insert(ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
+    }
+    response.insert(
+        ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static(PREFLIGHT_MAX_AGE),
+    );
+    response.append(
+        VARY,
+        HeaderValue::from_static("Access-Control-Request-Method, Access-Control-Request-Headers"),
+    );
+}
+
 async fn probe(
     State(config): State<Arc<Config>>,
     method: Method,
     OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> Response<Body> {
     let authorized_path = path_matches(&config.pathname, uri.path());
     let authorized_token = token_matches(uri.query(), &config.token);
+    let allow_origin = allowed_origin(&config.cors, headers.get(ORIGIN));
+    let preflight = is_preflight(&method, &headers);
 
-    let response = if !authorized_path || !authorized_token {
+    let mut response = if !authorized_path || !authorized_token {
         // Empty 404: do not reveal which check failed or return a service banner.
         StatusCode::NOT_FOUND.into_response()
+    } else if preflight {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        if allow_origin.is_some() {
+            add_preflight_headers(&headers, response.headers_mut());
+        }
+        response
     } else {
         Response::builder()
             .status(StatusCode::OK)
@@ -119,6 +277,18 @@ async fn probe(
             .body(Body::from("ok"))
             .expect("building a static HTTP response cannot fail")
     };
+
+    if let Some(value) = allow_origin {
+        response
+            .headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    if matches!(config.cors, Cors::List(_)) && headers.contains_key(ORIGIN) {
+        // The answer depends on Origin, so shared caches must key on it.
+        response
+            .headers_mut()
+            .append(VARY, HeaderValue::from_static("Origin"));
+    }
 
     println!("{}", log_line(&method, uri.path(), response.status()));
     response
@@ -205,8 +375,70 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{log_line, path_matches, token_matches};
-    use axum::http::{Method, StatusCode};
+    use super::{allowed_origin, log_line, parse_cors, path_matches, token_matches, Cors};
+    use axum::http::{HeaderValue, Method, StatusCode};
+
+    fn list(origins: &[&str]) -> Cors {
+        Cors::List(origins.iter().map(|o| o.to_string()).collect())
+    }
+
+    #[test]
+    fn cors_defaults_to_any_and_empty_disables() {
+        assert_eq!(parse_cors(None), Ok(Cors::Any));
+        assert_eq!(parse_cors(Some("*")), Ok(Cors::Any));
+        assert_eq!(parse_cors(Some(" * ")), Ok(Cors::Any));
+        assert_eq!(parse_cors(Some("")), Ok(Cors::Disabled));
+        assert_eq!(parse_cors(Some(" , ")), Ok(Cors::Disabled));
+    }
+
+    #[test]
+    fn cors_list_is_normalized() {
+        assert_eq!(
+            parse_cors(Some(
+                "HTTPS://App.Example.com:443/, http://192.168.1.10:3000"
+            )),
+            Ok(list(&[
+                "https://app.example.com",
+                "http://192.168.1.10:3000"
+            ]))
+        );
+    }
+
+    #[test]
+    fn cors_rejects_invalid_entries() {
+        for value in [
+            "*,https://a.example",
+            "app.example.com",
+            "ftp://a.example",
+            "https://a.example/path",
+            "https://a.example?x=1",
+            "https://a.example#x",
+            "https://user@a.example",
+            "null",
+            "https://*.example.com",
+        ] {
+            assert!(parse_cors(Some(value)).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn allowed_origin_follows_config() {
+        let origin = HeaderValue::from_static("https://a.example");
+        let other = HeaderValue::from_static("https://b.example");
+        let null = HeaderValue::from_static("null");
+
+        assert_eq!(allowed_origin(&Cors::Any, None), None);
+        assert_eq!(
+            allowed_origin(&Cors::Any, Some(&origin)),
+            Some(HeaderValue::from_static("*"))
+        );
+        assert_eq!(allowed_origin(&Cors::Disabled, Some(&origin)), None);
+
+        let cors = list(&["https://a.example"]);
+        assert_eq!(allowed_origin(&cors, Some(&origin)), Some(origin.clone()));
+        assert_eq!(allowed_origin(&cors, Some(&other)), None);
+        assert_eq!(allowed_origin(&cors, Some(&null)), None);
+    }
 
     #[test]
     fn log_line_has_method_path_and_status() {
@@ -259,7 +491,7 @@ mod tests {
 
 #[cfg(test)]
 mod server_tests {
-    use super::{router, serve, tls, Config};
+    use super::{router, serve, tls, Config, Cors};
     use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -313,11 +545,16 @@ mod server_tests {
     }
 
     async fn start() -> u16 {
+        start_with(Cors::Any).await
+    }
+
+    async fn start_with(cors: Cors) -> u16 {
         let (cert, key) = tls::self_signed().unwrap();
         let acceptor = tls::acceptor_from_pem(cert.as_bytes(), key.as_bytes()).unwrap();
         let config = Config {
             pathname: "/health".into(),
             token: "secret".into(),
+            cors,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -325,11 +562,20 @@ mod server_tests {
         port
     }
 
-    async fn request<S>(mut stream: S, target: &str) -> String
+    async fn request<S>(stream: S, target: &str) -> String
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let req = format!("GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        send(stream, "GET", target, "").await
+    }
+
+    /// Sends one request; `headers` is extra header lines, each ending in CRLF.
+    async fn send<S>(mut stream: S, method: &str, target: &str, headers: &str) -> String
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let req =
+            format!("{method} {target} HTTP/1.1\r\nHost: x\r\n{headers}Connection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
@@ -363,5 +609,127 @@ mod server_tests {
         let response = request(https, "/health?token=secret").await;
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.ends_with("ok"), "{response}");
+    }
+
+    async fn http(port: u16, method: &str, target: &str, headers: &str) -> String {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        send(stream, method, target, headers)
+            .await
+            .to_ascii_lowercase()
+    }
+
+    const PREFLIGHT: &str = "Origin: https://app.example\r\n\
+        Access-Control-Request-Method: PUT\r\n\
+        Access-Control-Request-Headers: x-custom, content-type\r\n\
+        Access-Control-Request-Private-Network: true\r\n";
+
+    #[tokio::test]
+    async fn cors_any_adds_headers_only_with_origin() {
+        let port = start().await;
+
+        let response = http(port, "GET", "/health?token=secret", "").await;
+        assert!(response.starts_with("http/1.1 200"), "{response}");
+        assert!(!response.contains("access-control-"), "{response}");
+
+        let origin = "Origin: https://app.example\r\n";
+        let response = http(port, "GET", "/health?token=secret", origin).await;
+        assert!(response.starts_with("http/1.1 200"), "{response}");
+        assert!(
+            response.contains("access-control-allow-origin: *\r\n"),
+            "{response}"
+        );
+        assert!(!response.contains("vary:"), "{response}");
+        assert!(
+            !response.contains("access-control-allow-credentials"),
+            "{response}"
+        );
+
+        let response = http(port, "GET", "/health?token=wrong", origin).await;
+        assert!(response.starts_with("http/1.1 404"), "{response}");
+        assert!(
+            response.contains("access-control-allow-origin: *\r\n"),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_is_answered_after_authorization() {
+        let port = start().await;
+
+        let response = http(port, "OPTIONS", "/health?token=secret", PREFLIGHT).await;
+        assert!(response.starts_with("http/1.1 204"), "{response}");
+        assert!(
+            response.contains("access-control-allow-origin: *\r\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("access-control-allow-methods: put\r\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("access-control-allow-headers: x-custom, content-type\r\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("access-control-allow-private-network: true\r\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("access-control-max-age: 7200\r\n"),
+            "{response}"
+        );
+        assert!(
+            response.contains("vary: access-control-request-method"),
+            "{response}"
+        );
+        assert!(response.ends_with("\r\n\r\n"), "empty body: {response}");
+
+        let response = http(port, "OPTIONS", "/health?token=wrong", PREFLIGHT).await;
+        assert!(response.starts_with("http/1.1 404"), "{response}");
+        assert!(
+            !response.contains("access-control-allow-methods"),
+            "{response}"
+        );
+
+        // OPTIONS without Access-Control-Request-Method is a normal request.
+        let origin = "Origin: https://app.example\r\n";
+        let response = http(port, "OPTIONS", "/health?token=secret", origin).await;
+        assert!(response.starts_with("http/1.1 200"), "{response}");
+        assert!(response.ends_with("ok"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn cors_list_echoes_allowed_origin_only() {
+        let port = start_with(Cors::List(vec!["https://app.example".into()])).await;
+
+        let origin = "Origin: https://app.example\r\n";
+        let response = http(port, "GET", "/health?token=secret", origin).await;
+        assert!(
+            response.contains("access-control-allow-origin: https://app.example\r\n"),
+            "{response}"
+        );
+        assert!(response.contains("vary: origin\r\n"), "{response}");
+
+        let other = "Origin: https://evil.example\r\n";
+        let response = http(port, "GET", "/health?token=secret", other).await;
+        assert!(response.starts_with("http/1.1 200"), "{response}");
+        assert!(!response.contains("access-control-"), "{response}");
+        assert!(response.contains("vary: origin\r\n"), "{response}");
+
+        let preflight = PREFLIGHT.replace("app.example", "evil.example");
+        let response = http(port, "OPTIONS", "/health?token=secret", &preflight).await;
+        assert!(response.starts_with("http/1.1 204"), "{response}");
+        assert!(!response.contains("access-control-"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn cors_disabled_sends_no_headers() {
+        let port = start_with(Cors::Disabled).await;
+
+        let origin = "Origin: https://app.example\r\n";
+        let response = http(port, "GET", "/health?token=secret", origin).await;
+        assert!(response.starts_with("http/1.1 200"), "{response}");
+        assert!(!response.contains("access-control-"), "{response}");
+        assert!(!response.contains("vary:"), "{response}");
     }
 }

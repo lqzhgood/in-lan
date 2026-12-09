@@ -21,6 +21,7 @@ Unauthorized requests receive an empty `404 Not Found` response. The service doe
 | `TOKEN` | empty | Optional token required in the `token` query parameter |
 | `TLS_CERT_FILE` | `/data/cert.pem` | PEM certificate (may include the full chain) |
 | `TLS_KEY_FILE` | `/data/key.pem` | PEM private key (PKCS#8, PKCS#1/RSA or SEC1/EC) |
+| `CORS_ORIGIN` | `*` | Origins allowed to read responses from a browser; see [CORS](#cors-browser-access) |
 
 Path and token:
 
@@ -50,6 +51,36 @@ The certificate is chosen at startup:
 - Generated files are written with mode `0644` so they are easy to copy or replace on a NAS.
 - **Use your own certificate:** put it in the mounted directory as `cert.pem` and `key.pem` (or point the two variables at other files), then restart the container. Certificates are read only at startup.
 - **Renew the self-signed certificate:** delete both files and restart.
+
+## CORS (browser access)
+
+Web pages on other origins can call the probe with `fetch` and read the result. `CORS_ORIGIN` controls which origins are allowed:
+
+| `CORS_ORIGIN` | Result |
+| --- | --- |
+| not set (default) or `*` | Every origin: `Access-Control-Allow-Origin: *` |
+| `https://a.example,http://192.168.1.10:3000` | Only the listed origins; the request's `Origin` is echoed back with `Vary: Origin` |
+| empty (`CORS_ORIGIN=`) | CORS is off and no CORS headers are sent |
+
+- An empty value turns CORS off. This is the opposite of `PATHNAME` and `TOKEN`, where empty means "no restriction".
+- Each entry must be an `http` or `https` origin (`scheme://host[:port]`) with no path, query or user info. One trailing `/` is allowed. Entries are normalized (lowercase, default port removed) and matched exactly. Wildcard subdomains and `null` are not supported, and `*` cannot be mixed with other entries. An invalid value stops startup.
+- CORS headers are added only when the request has an `Origin` header, so `curl` and other non-browser clients see the same responses as before.
+- The `404` for a failed path or token check also carries the CORS headers, so the calling page can tell a wrong token apart from an unreachable service. The body stays empty.
+- Credentials (cookies, HTTP auth) are not supported: `Access-Control-Allow-Credentials` is never sent. Put the token in the URL as usual.
+- Preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`): the path and token are checked first, and a failure returns the empty `404`. On success the response is `204` with an empty body. The requested method and headers are echoed in `Access-Control-Allow-Methods` and `Access-Control-Allow-Headers`, `Access-Control-Max-Age` is `7200`, and `Access-Control-Allow-Private-Network: true` is added when the browser asks for it.
+
+Example from a page on another origin:
+
+```js
+const res = await fetch("https://192.168.1.20:8080/health?token=...");
+console.log(res.status, await res.text()); // 200 "ok"
+```
+
+Browser notes for calling a LAN address:
+
+- **Mixed content.** An `https://` page cannot call an `http://` address. Use `https://` for the probe, too.
+- **Self-signed certificate.** A browser `fetch` cannot skip certificate checks. Either install your own trusted certificate, or open the probe URL once in the same browser and accept the warning (this has to be repeated per browser and profile).
+- **Local network permission.** Recent Chrome versions ask the user before a public website can reach a private-network address. The user has to allow it once for the calling site.
 
 ## Run locally
 
@@ -107,7 +138,7 @@ curl -i  'http://127.0.0.1:8080/health?token=wrong'
 
 ## Deploy with Docker Compose
 
-Edit the commented values (`ports`, `PATHNAME`, `TOKEN`) in `compose.yaml`, then run:
+Edit the commented values (`ports`, `PATHNAME`, `TOKEN`, `CORS_ORIGIN`) in `compose.yaml`, then run:
 
 ```sh
 docker compose pull

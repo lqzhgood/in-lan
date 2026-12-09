@@ -13,6 +13,9 @@ services:
       PATHNAME: ""
       # Empty disables token authentication; set a long random value.
       TOKEN: ""
+      # Browser origins allowed to call the probe. Unset means *; empty disables CORS.
+      # CORS_ORIGIN: "https://app.example.com,http://192.168.1.10:3000"
+      CORS_ORIGIN: "*"
     volumes:
       # cert.pem + key.pem: put your own here, or a 10-year self-signed pair is
       # created on first start and reused afterwards.
